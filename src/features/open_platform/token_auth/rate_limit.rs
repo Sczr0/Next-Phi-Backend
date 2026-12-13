@@ -8,8 +8,19 @@ use super::models::{
     OpenApiRateLimitBucketSnapshot, OpenApiRateLimitSnapshot, RateBucketKey, RateWindow,
 };
 
-static OPEN_API_RATE_LIMITER: Lazy<Mutex<HashMap<RateBucketKey, RateWindow>>> =
-    Lazy::new(|| Mutex::new(HashMap::new()));
+const OPEN_API_RATE_BUCKET_CAP: usize = 50_000;
+
+struct RateLimiterState {
+    buckets: HashMap<RateBucketKey, RateWindow>,
+    last_prune_slot: i64,
+}
+
+static OPEN_API_RATE_LIMITER: Lazy<Mutex<RateLimiterState>> = Lazy::new(|| {
+    Mutex::new(RateLimiterState {
+        buckets: HashMap::new(),
+        last_prune_slot: i64::MIN,
+    })
+});
 
 pub(super) async fn ensure_rate_limit(
     key_id: &str,
@@ -25,7 +36,20 @@ pub(super) async fn ensure_rate_limit(
         client_ip: client_ip.unwrap_or("-").to_string(),
     };
     let mut guard = OPEN_API_RATE_LIMITER.lock().await;
-    let entry = guard.entry(bucket_key).or_insert(RateWindow {
+    if guard.buckets.len() >= OPEN_API_RATE_BUCKET_CAP && guard.last_prune_slot != minute_slot {
+        guard
+            .buckets
+            .retain(|_, v| v.minute_slot >= minute_slot.saturating_sub(1));
+        guard.last_prune_slot = minute_slot;
+        if guard.buckets.capacity() > OPEN_API_RATE_BUCKET_CAP * 2 {
+            guard.buckets.shrink_to_fit();
+        }
+    }
+    if guard.buckets.len() >= OPEN_API_RATE_BUCKET_CAP && !guard.buckets.contains_key(&bucket_key) {
+        return false;
+    }
+
+    let entry = guard.buckets.entry(bucket_key).or_insert(RateWindow {
         minute_slot,
         count: 0,
     });
@@ -39,10 +63,6 @@ pub(super) async fn ensure_rate_limit(
         return false;
     }
     entry.count += 1;
-
-    if guard.len() > 50_000 {
-        guard.retain(|_, v| v.minute_slot >= minute_slot - 1);
-    }
     true
 }
 
@@ -67,6 +87,7 @@ pub async fn snapshot_rate_limit_by_key(
 
     if include_client_ip {
         let mut buckets: Vec<OpenApiRateLimitBucketSnapshot> = guard
+            .buckets
             .iter()
             .filter(|(bucket, window)| bucket.key_id == key_id && window.minute_slot == minute_slot)
             .map(|(bucket, window)| OpenApiRateLimitBucketSnapshot {
@@ -100,7 +121,7 @@ pub async fn snapshot_rate_limit_by_key(
 
     let mut per_route: HashMap<String, u32> = HashMap::new();
     let mut total_request_count = 0_u64;
-    for (bucket, window) in guard.iter() {
+    for (bucket, window) in &guard.buckets {
         if bucket.key_id != key_id || window.minute_slot != minute_slot {
             continue;
         }

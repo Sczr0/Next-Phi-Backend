@@ -51,6 +51,31 @@ impl RateLimitState {
             }),
         })
     }
+
+    /// 定期回收过期限流状态，避免长尾 IP 无限占用内存。
+    pub fn retain_recent(&self) {
+        self.inner.global.retain_recent();
+        self.inner.global.shrink_to_fit();
+        self.inner.expensive.retain_recent();
+        self.inner.expensive.shrink_to_fit();
+    }
+
+    /// 在后台任务注册表中启动周期性限流表回收任务（每 60s 一次）。
+    pub fn spawn_cleanup_task(&self, background: &crate::background::BackgroundTasks) {
+        let state = self.clone();
+        background.spawn(move |mut shutdown| async move {
+            let mut ticker = tokio::time::interval(std::time::Duration::from_secs(60));
+            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            loop {
+                tokio::select! {
+                    _ = ticker.tick() => {
+                        state.retain_recent();
+                    }
+                    _ = shutdown.changed() => break,
+                }
+            }
+        });
+    }
 }
 
 fn keyed(per_minute: u32) -> KeyedLimiter {
@@ -107,7 +132,7 @@ fn client_ip(req: &Request, trust_forwarded_for: bool) -> String {
             .get("x-real-ip")
             .and_then(|v| v.to_str().ok())
             .map(str::trim)
-            .filter(|s| !s.is_empty())
+            .filter(|s| !s.is_empty() && s.parse::<std::net::IpAddr>().is_ok())
         {
             return ip.to_string();
         }
@@ -123,7 +148,7 @@ fn header_first_ip(value: Option<&HeaderValue>) -> Option<String> {
         .and_then(|v| v.to_str().ok())
         .and_then(|s| s.split(',').next())
         .map(str::trim)
-        .filter(|s| !s.is_empty())
+        .filter(|s| !s.is_empty() && s.parse::<std::net::IpAddr>().is_ok())
         .map(str::to_string)
 }
 
@@ -172,5 +197,11 @@ mod tests {
         assert!(should_skip("/_ill/ill/1.png"));
         assert!(should_skip("/docs"));
         assert!(!should_skip("/api/v2/save"));
+    }
+
+    #[test]
+    fn rejects_non_ip_forwarded_header_values() {
+        let bogus = HeaderValue::from_static("not-an-ip-address-or-huge-garbage");
+        assert!(header_first_ip(Some(&bogus)).is_none());
     }
 }

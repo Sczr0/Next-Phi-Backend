@@ -14,7 +14,7 @@ use moka::future::Cache;
 use phi_backend::background::BackgroundTasks;
 use phi_backend::features::auth::client::TapTapClient;
 use phi_backend::features::stats;
-use phi_backend::router::build_app;
+use phi_backend::router::build_app_with_background;
 use phi_backend::startup::chart_loader::{ChartConstantsMap, load_chart_constants};
 use phi_backend::startup::observability::{fatal_exit, init_sentry, init_tracing};
 use phi_backend::startup::{run_startup_checks, song_loader};
@@ -242,7 +242,12 @@ async fn main() {
     };
 
     // 构建路由（含中间件）
-    let app = build_app(app_state, config, stats_handle_opt.as_ref());
+    let app = build_app_with_background(
+        app_state,
+        config,
+        stats_handle_opt.as_ref(),
+        Some(&background_tasks),
+    );
 
     if let Err(e) = watchdog.start_watchdog_task() {
         tracing::warn!("看门狗任务启动失败: {}", e);

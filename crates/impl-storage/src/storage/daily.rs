@@ -41,7 +41,7 @@ const DAILY_DAU_USERS_WITH_OFFSET_SQL: &str = r"
     SELECT date(ts_utc, ?) as date,
            COUNT(DISTINCT user_hash) as active_users
     FROM events
-    WHERE ts_utc BETWEEN ? AND ?
+    WHERE ts_utc BETWEEN ? AND ? AND user_hash IS NOT NULL
     GROUP BY date
     ORDER BY date ASC
 ";
@@ -50,7 +50,7 @@ const DAILY_DAU_IPS_WITH_OFFSET_SQL: &str = r"
     SELECT date(ts_utc, ?) as date,
            COUNT(DISTINCT client_ip_hash) as active_ips
     FROM events
-    WHERE ts_utc BETWEEN ? AND ?
+    WHERE ts_utc BETWEEN ? AND ? AND client_ip_hash IS NOT NULL
     GROUP BY date
     ORDER BY date ASC
 ";
@@ -58,13 +58,13 @@ const DAILY_DAU_IPS_WITH_OFFSET_SQL: &str = r"
 const DAILY_DAU_USERS_SLICE_SQL: &str = r"
     SELECT COUNT(DISTINCT user_hash) as active_users
     FROM events
-    WHERE ts_utc BETWEEN ? AND ?
+    WHERE ts_utc BETWEEN ? AND ? AND user_hash IS NOT NULL
 ";
 
 const DAILY_DAU_IPS_SLICE_SQL: &str = r"
     SELECT COUNT(DISTINCT client_ip_hash) as active_ips
     FROM events
-    WHERE ts_utc BETWEEN ? AND ?
+    WHERE ts_utc BETWEEN ? AND ? AND client_ip_hash IS NOT NULL
 ";
 
 fn merge_daily_dau_counts(
@@ -359,7 +359,41 @@ mod tests {
         let d0 = today - chrono::Duration::days(3);
         storage.insert_events(&[make_evt(d0, "u0")]).await.unwrap();
         let done3 = storage.ensure_hot_window_aggregated(30, sh).await.unwrap();
-        assert_eq!(done3, 1, "缺失天应被自愈补齐");
+        assert_eq!(done3, 1, "自愈应补齐 d0");
+    }
+
+    #[tokio::test]
+    async fn local_event_day_counts_excludes_today_early_morning_cst() {
+        let storage = build_tmp_storage_daily("local_day_bounds").await;
+        let sh: chrono_tz::Tz = "Asia/Shanghai".parse().unwrap();
+        let today = chrono::Utc::now().with_timezone(&sh).date_naive();
+        let yesterday = today - chrono::Duration::days(1);
+        let lower = today - chrono::Duration::days(7);
+
+        // 今天 01:00 CST = 昨天 17:00 UTC；绝不能落入 yesterday 的统计窗口导致今日半天被写进预聚合
+        let ts_today_early = sh
+            .from_local_datetime(&NaiveDateTime::new(
+                today,
+                NaiveTime::from_hms_opt(1, 0, 0).unwrap(),
+            ))
+            .single()
+            .unwrap()
+            .with_timezone(&Utc);
+        storage
+            .insert_events(&[evt_null_route(ts_today_early, "save", "submit", "inst-a")])
+            .await
+            .unwrap();
+
+        let lower_s = lower.format("%Y-%m-%d").to_string();
+        let upper_s = yesterday.format("%Y-%m-%d").to_string();
+        let rows = storage
+            .local_event_day_counts(&lower_s, &upper_s, sh)
+            .await
+            .unwrap();
+        assert!(
+            rows.is_empty(),
+            "今天 01:00 CST 不应出现在截至昨天的本地日计数中: {rows:?}"
+        );
     }
 }
 
@@ -1088,6 +1122,13 @@ impl StatsStorage {
         end_date: &str,
         tz: Tz,
     ) -> Result<Vec<(String, i64)>, AppError> {
+        let start_day = NaiveDate::parse_from_str(start_date, "%Y-%m-%d")
+            .map_err(|e| AppError::Internal(format!("parse start_date {start_date}: {e}")))?;
+        let end_day = NaiveDate::parse_from_str(end_date, "%Y-%m-%d")
+            .map_err(|e| AppError::Internal(format!("parse end_date {end_date}: {e}")))?;
+        let (start_utc, _) = local_day_bounds_utc(tz, start_day);
+        let (_, end_utc) = local_day_bounds_utc(tz, end_day);
+
         let now_utc = Utc::now();
         let off_min =
             (now_utc.with_timezone(&tz).naive_local() - now_utc.naive_utc()).num_minutes();
@@ -1100,8 +1141,8 @@ impl StatsStorage {
              ORDER BY day ASC",
         )
         .bind(&modifier)
-        .bind(format!("{start_date}T00:00:00Z"))
-        .bind(format!("{end_date}T23:59:59Z"))
+        .bind(&start_utc)
+        .bind(&end_utc)
         .fetch_all(&self.pool)
         .await
         .map_err(|e| AppError::Internal(format!("local event day counts: {e}")))?;
@@ -1111,6 +1152,9 @@ impl StatsStorage {
             let day: String = r
                 .try_get("day")
                 .map_err(|e| AppError::Internal(format!("read day: {e}")))?;
+            if day.as_str() < start_date || day.as_str() > end_date {
+                continue;
+            }
             let count: i64 = r
                 .try_get("c")
                 .map_err(|e| AppError::Internal(format!("read day count: {e}")))?;

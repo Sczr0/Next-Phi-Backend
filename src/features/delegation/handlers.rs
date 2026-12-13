@@ -620,10 +620,13 @@ pub async fn authenticate_bearer(
     if !token.starts_with("dqa_") {
         return Ok(None);
     }
-    let Some(context) = storage()
-        .authenticate_access(&sha256_hex(token), now())
-        .await?
-    else {
+    let Some(st) = super::try_storage() else {
+        return Err(AppError::Auth("delegation 未启用".into()));
+    };
+    let Some(cfg) = super::try_config() else {
+        return Err(AppError::Auth("delegation 未启用".into()));
+    };
+    let Some(context) = st.authenticate_access(&sha256_hex(token), now()).await? else {
         return Err(AppError::Auth("delegation token is not active".into()));
     };
     if !scopes_contain(&context.scopes, required_scope) {
@@ -632,7 +635,7 @@ pub async fn authenticate_bearer(
         )));
     }
     let credential = open_credential(
-        &config().credential_key,
+        &cfg.credential_key,
         &context.delegation_id,
         &context.credential_ciphertext,
     )?;
@@ -656,5 +659,35 @@ mod tests {
         assert!(valid_pkce_challenge(&"a".repeat(43)));
         assert!(!valid_pkce_challenge(&"a".repeat(42)));
         assert!(!valid_pkce_challenge(&"a".repeat(43).replace('a', "!")));
+    }
+
+    #[tokio::test]
+    async fn authenticate_bearer_rejects_dqa_without_panic_when_uninitialized() {
+        let mut headers = HeaderMap::new();
+        assert!(
+            authenticate_bearer(&headers, SAVE_SCOPE)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        headers.insert(
+            axum::http::header::AUTHORIZATION,
+            axum::http::HeaderValue::from_static("Bearer regular-jwt"),
+        );
+        assert!(
+            authenticate_bearer(&headers, SAVE_SCOPE)
+                .await
+                .unwrap()
+                .is_none()
+        );
+
+        headers.insert(
+            axum::http::header::AUTHORIZATION,
+            axum::http::HeaderValue::from_static("Bearer dqa_uninitialized_probe"),
+        );
+        let res = authenticate_bearer(&headers, SAVE_SCOPE).await;
+        if super::super::try_storage().is_none() {
+            assert!(matches!(res, Err(AppError::Auth(_))));
+        }
     }
 }

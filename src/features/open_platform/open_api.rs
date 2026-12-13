@@ -21,25 +21,11 @@ pub use self::rks::open_post_rks_history;
 pub use self::save::open_save_data;
 pub use self::search::open_search_songs;
 
-pub fn create_open_platform_open_api_router() -> Router<AppState> {
+pub fn create_open_platform_expensive_open_api_router() -> Router<AppState> {
     let public_read_policy = OpenApiRoutePolicy::new(&["public.read"]);
     let profile_read_policy = OpenApiRoutePolicy::new(&["profile.read"]);
 
     Router::<AppState>::new()
-        .route(
-            "/open/auth/qrcode",
-            post(open_auth_qrcode).route_layer(axum::middleware::from_fn_with_state(
-                profile_read_policy.clone(),
-                open_api_token_middleware,
-            )),
-        )
-        .route(
-            "/open/auth/qrcode/{qr_id}/status",
-            get(open_auth_qrcode_status).route_layer(axum::middleware::from_fn_with_state(
-                profile_read_policy.clone(),
-                open_api_token_middleware,
-            )),
-        )
         .route(
             "/open/save",
             post(open_save_data).route_layer(axum::middleware::from_fn_with_state(
@@ -57,14 +43,35 @@ pub fn create_open_platform_open_api_router() -> Router<AppState> {
         .route(
             "/open/image/song",
             post(open_image_song).route_layer(axum::middleware::from_fn_with_state(
-                profile_read_policy.clone(),
+                profile_read_policy,
                 open_api_token_middleware,
             )),
         )
         .route(
             "/open/songs/search",
             get(open_search_songs).route_layer(axum::middleware::from_fn_with_state(
-                public_read_policy.clone(),
+                public_read_policy,
+                open_api_token_middleware,
+            )),
+        )
+}
+
+pub fn create_open_platform_standard_open_api_router() -> Router<AppState> {
+    let public_read_policy = OpenApiRoutePolicy::new(&["public.read"]);
+    let profile_read_policy = OpenApiRoutePolicy::new(&["profile.read"]);
+
+    Router::<AppState>::new()
+        .route(
+            "/open/auth/qrcode",
+            post(open_auth_qrcode).route_layer(axum::middleware::from_fn_with_state(
+                profile_read_policy.clone(),
+                open_api_token_middleware,
+            )),
+        )
+        .route(
+            "/open/auth/qrcode/{qr_id}/status",
+            get(open_auth_qrcode_status).route_layer(axum::middleware::from_fn_with_state(
+                profile_read_policy.clone(),
                 open_api_token_middleware,
             )),
         )
@@ -89,4 +96,9 @@ pub fn create_open_platform_open_api_router() -> Router<AppState> {
                 open_api_token_middleware,
             )),
         )
+}
+
+pub fn create_open_platform_open_api_router() -> Router<AppState> {
+    create_open_platform_standard_open_api_router()
+        .merge(create_open_platform_expensive_open_api_router())
 }

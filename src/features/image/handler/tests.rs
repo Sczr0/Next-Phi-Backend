@@ -625,3 +625,64 @@ async fn user_bn_rejects_scores_over_limit() {
         Ok(_) => panic!("expected Validation error, got Ok"),
     }
 }
+
+#[test]
+fn validate_image_query_opts_enforces_width_and_quality_bounds() {
+    use super::output::{MAX_IMAGE_WIDTH, validate_image_query_opts};
+
+    let mut q = ImageQueryOpts {
+        format: None,
+        template: None,
+        width: Some(0),
+        webp_quality: None,
+        webp_lossless: None,
+    };
+    assert!(validate_image_query_opts(&q).is_err());
+
+    q.width = Some(MAX_IMAGE_WIDTH + 1);
+    assert!(validate_image_query_opts(&q).is_err());
+
+    q.width = Some(1024);
+    q.webp_quality = Some(0);
+    assert!(validate_image_query_opts(&q).is_err());
+
+    q.webp_quality = Some(101);
+    assert!(validate_image_query_opts(&q).is_err());
+
+    q.webp_quality = Some(80);
+    assert!(validate_image_query_opts(&q).is_ok());
+}
+
+#[test]
+fn user_bn_compute_rejects_non_finite_or_out_of_range_acc() {
+    let mut catalog = crate::song_contract::SongCatalog::default();
+    let info = Arc::new(crate::features::song::models::SongInfo {
+        id: "song-1".into(),
+        name: "Song One".into(),
+        composer: "Comp".into(),
+        illustrator: "Ill".into(),
+        chart_constants: crate::startup::chart_loader::ChartConstants {
+            ez: None,
+            hd: None,
+            in_level: Some(15.0),
+            at: None,
+        },
+    });
+    catalog.by_id.insert(info.id.clone(), Arc::clone(&info));
+    catalog.rebuild_search_cache();
+    let catalog = Arc::new(catalog);
+
+    for bad_acc in [f64::INFINITY, f64::NAN, 100.5, -0.1] {
+        let items = vec![crate::features::image::types::UserScoreItem {
+            song: "song-1".into(),
+            difficulty: "IN".into(),
+            acc: bad_acc,
+            score: None,
+        }];
+        let res = super::user_bn_compute::build_user_bn_compute_output(items, Arc::clone(&catalog));
+        assert!(
+            matches!(res, Err(crate::error::AppError::Validation(_))),
+            "expected Validation for acc={bad_acc}"
+        );
+    }
+}

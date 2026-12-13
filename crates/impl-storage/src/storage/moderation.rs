@@ -276,7 +276,7 @@ impl StatsStorage {
     ) -> Result<(), AppError> {
         let reason_clean = reason.map(str::trim).filter(|v| !v.is_empty());
         let mut tx = self
-            .pool
+            .state_pool
             .begin()
             .await
             .map_err(|e| AppError::Internal(format!("moderation tx begin: {e}")))?;

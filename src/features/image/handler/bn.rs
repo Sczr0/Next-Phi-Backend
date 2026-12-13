@@ -118,6 +118,12 @@ pub async fn render_bn(
     let (meta, updated_for_cache) = fetch_image_save_meta(source, taptap_version).await?;
 
     validate_image_query_opts(&q)?;
+    if req.n > super::output::MAX_BN_N {
+        return Err(AppError::Validation(format!(
+            "n 不能超过 {}",
+            super::output::MAX_BN_N
+        )));
+    }
 
     // SVG 模式强制外链曲绘且不内嵌图片；缓存维度在同一处归一化，避免 hit/put 分叉。
     let output = ImageOutputCacheSpec::from_query(&q, req.embed_images);

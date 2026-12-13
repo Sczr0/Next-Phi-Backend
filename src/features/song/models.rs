@@ -608,42 +608,45 @@ impl SongCatalog {
         mode: SearchMode,
         options: SearchOptions,
     ) -> Vec<Arc<SongInfo>> {
-        let tokens = parse_tokens(query, options);
-        if tokens.is_empty() {
+        let raw_tokens = parse_tokens(query, options);
+        if raw_tokens.is_empty() {
             return Vec::new();
         }
+        let tokens: Vec<PreparedToken> = raw_tokens
+            .into_iter()
+            .map(|t| PreparedToken::new(t, options))
+            .collect();
 
-        // 预备集合
-        let all_ids: HashSet<&str> = self.by_id.keys().map(std::string::String::as_str).collect();
-
-        // 计算每个 token 匹配到的歌曲 ID 集合
-        let mut positives: Vec<HashSet<&str>> = Vec::new();
+        // 计算每个 token 匹配到的歌曲 ID 集合及别名命中集合（供后续 O(1) 计分复用）。
+        let mut positives: Vec<(HashSet<&str>, HashSet<&str>)> = Vec::new();
+        let mut positive_tokens: Vec<&PreparedToken> = Vec::new();
         let mut negatives: Vec<HashSet<&str>> = Vec::new();
 
         for t in &tokens {
-            let matched = self.match_token(&t.text, options);
+            let (matched, nick_matched) = self.match_token_with_nicks(t, options);
             if t.is_exclude {
                 negatives.push(matched);
             } else {
-                positives.push(matched);
+                positives.push((matched, nick_matched));
+                positive_tokens.push(t);
             }
         }
 
         // 合并正向匹配：AND 交集 / OR 并集
         let mut current: HashSet<&str> = if positives.is_empty() {
             // 若没有正向 token，则从全集开始，后续只做排除
-            all_ids.clone()
+            self.by_id.keys().map(String::as_str).collect()
         } else {
             match mode {
                 SearchMode::And => {
-                    let mut it = positives.into_iter();
-                    let first = it.next().unwrap_or_default();
-                    it.fold(first, |acc, set| &acc & &set)
+                    let mut it = positives.iter();
+                    let first = it.next().map(|(s, _)| s.clone()).unwrap_or_default();
+                    it.fold(first, |acc, (set, _)| &acc & set)
                 }
                 SearchMode::Or => {
                     let mut acc: HashSet<&str> = HashSet::new();
-                    for s in positives {
-                        acc = &acc | &s;
+                    for (s, _) in &positives {
+                        acc.extend(s.iter().copied());
                     }
                     acc
                 }
@@ -651,34 +654,39 @@ impl SongCatalog {
         };
 
         // 应用排除集
-        for n in negatives {
-            current = &current - &n;
+        for n in &negatives {
+            current.retain(|id| !n.contains(id));
         }
 
-        // 转换为 Arc 并简单排序（粗略相关性）：精确等于 > 前缀 > 子串；官方名 > 别名 > 作曲 > ID
-        let mut results: Vec<Arc<SongInfo>> = current
+        // 预计算每首候选曲目的得分（仅 O(M * T_pos)），并以 song.id 稳定破平局。
+        let nick_sets: Vec<&HashSet<&str>> = positives.iter().map(|(_, n)| n).collect();
+        let mut scored: Vec<(i32, Arc<SongInfo>)> = current
             .into_iter()
-            .filter_map(|id| self.by_id.get(id).map(Arc::clone))
+            .filter_map(|id| self.by_id.get(id))
+            .map(|song| {
+                let s = score_song_prepared(song, &positive_tokens, &nick_sets, options);
+                (s, Arc::clone(song))
+            })
             .collect();
 
-        results.sort_by(|a, b| {
-            score_song(a, &tokens, options, self)
-                .cmp(&score_song(b, &tokens, options, self))
-                .reverse()
-        });
-
-        results
+        scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.id.cmp(&b.1.id)));
+        scored.into_iter().map(|(_, song)| song).collect()
     }
 
-    /// 针对单个 token 生成命中的歌曲 ID 集合（按任意字段）
-    fn match_token<'a>(&'a self, token: &str, options: SearchOptions) -> HashSet<&'a str> {
+    /// 针对单个预处理 token 生成命中的歌曲 ID 集合与别名命中集合（按任意字段）
+    fn match_token_with_nicks<'a>(
+        &'a self,
+        token: &PreparedToken,
+        options: SearchOptions,
+    ) -> (HashSet<&'a str>, HashSet<&'a str>) {
         let mut set: HashSet<&str> = HashSet::new();
+        let mut nick_set: HashSet<&str> = HashSet::new();
 
         // 遍历所有歌曲：ID / 官方名 / 作曲者
         for s in self.by_id.values() {
-            if field_match(&s.id, token, options)
-                || field_match(&s.name, token, options)
-                || field_match(&s.composer, token, options)
+            if field_match_prepared(&s.id, token, options)
+                || field_match_prepared(&s.name, token, options)
+                || field_match_prepared(&s.composer, token, options)
             {
                 set.insert(s.id.as_str());
             }
@@ -686,14 +694,15 @@ impl SongCatalog {
 
         // 别名匹配：匹配到键则将该键下的歌曲全部加入
         for (nick, list) in &self.by_nickname {
-            if field_match(nick, token, options) {
+            if field_match_prepared(nick, token, options) {
                 for s in list {
                     set.insert(s.id.as_str());
+                    nick_set.insert(s.id.as_str());
                 }
             }
         }
 
-        set
+        (set, nick_set)
     }
 }
 
@@ -794,35 +803,65 @@ fn parse_tokens(input: &str, options: SearchOptions) -> Vec<Token> {
     tokens
 }
 
-/// 字段匹配：等于（忽略大小写）/ 前缀 / 子串
-fn field_match_rank(field: &str, token: &str, options: SearchOptions) -> Option<u8> {
-    if field.is_empty() || token.is_empty() {
+struct PreparedToken {
+    text: String,
+    lower: String,
+    normalized: String,
+    is_exclude: bool,
+}
+
+impl PreparedToken {
+    fn new(token: Token, options: SearchOptions) -> Self {
+        let (lower, normalized) = if options.case_insensitive {
+            (
+                token.text.to_lowercase(),
+                normalize_song_search_text(&token.text),
+            )
+        } else {
+            (String::new(), String::new())
+        };
+        Self {
+            text: token.text,
+            lower,
+            normalized,
+            is_exclude: token.is_exclude,
+        }
+    }
+}
+
+/// 字段匹配：等于（忽略大小写）/ 前缀 / 子串（复用预处理的 token 小写与归一化文本）
+fn field_match_rank_prepared(
+    field: &str,
+    token: &PreparedToken,
+    options: SearchOptions,
+) -> Option<u8> {
+    if field.is_empty() || token.text.is_empty() {
         return None;
     }
 
     if options.case_insensitive {
         let f = field.to_lowercase();
-        let t = token.to_lowercase();
+        let t = token.lower.as_str();
         if f == t {
             return Some(3);
         }
-        if options.prefix && f.starts_with(&t) {
+        if options.prefix && f.starts_with(t) {
             return Some(2);
         }
-        if options.substring && f.contains(&t) {
+        if options.substring && f.contains(t) {
             return Some(1);
         }
 
         let normalized_field = normalize_song_search_text(field);
-        let normalized_token = normalize_song_search_text(token);
+        let normalized_token = token.normalized.as_str();
         if !normalized_field.is_empty() && !normalized_token.is_empty() {
             if normalized_field == normalized_token {
                 return Some(3);
             }
-            if options.prefix && normalized_field.starts_with(&normalized_token) {
+            if options.prefix && normalized_field.starts_with(normalized_token) {
                 return Some(2);
             }
-            if options.substring && normalized_field.contains(&normalized_token) {
+            if options.substring && normalized_field.contains(normalized_token) {
                 return Some(1);
             }
         }
@@ -830,61 +869,53 @@ fn field_match_rank(field: &str, token: &str, options: SearchOptions) -> Option<
         return None;
     }
 
-    if field == token {
+    let tok = token.text.as_str();
+    if field == tok {
         return Some(3);
     }
-    if options.prefix && field.starts_with(token) {
+    if options.prefix && field.starts_with(tok) {
         return Some(2);
     }
-    if options.substring && field.contains(token) {
+    if options.substring && field.contains(tok) {
         return Some(1);
     }
 
     None
 }
 
-fn field_match(field: &str, token: &str, options: SearchOptions) -> bool {
-    field_match_rank(field, token, options).is_some()
+fn field_match_prepared(field: &str, token: &PreparedToken, options: SearchOptions) -> bool {
+    field_match_rank_prepared(field, token, options).is_some()
 }
 
 /// 简易打分：精确等于 > 前缀 > 子串；官方名 > 别名 > 作曲 > ID；多 token 累加
-fn score_song(
-    song: &Arc<SongInfo>,
-    tokens: &[Token],
+fn score_song_prepared(
+    song: &SongInfo,
+    positive_tokens: &[&PreparedToken],
+    nick_hits: &[&HashSet<&str>],
     options: SearchOptions,
-    catalog: &SongCatalog,
 ) -> i32 {
     let mut score = 0i32;
-    for t in tokens {
-        if t.is_exclude {
-            continue;
-        }
-        let tok = t.text.as_str();
-
+    for (idx, tok) in positive_tokens.iter().enumerate() {
         // 官方名
-        score += score_field(&song.name, tok, options, 100, 80, 60);
-        // 别名（任一匹配即可按权重计分）
-        let mut nick_scored = false;
-        for (nick, songs) in &catalog.by_nickname {
-            if !songs.iter().any(|candidate| candidate.id == song.id) {
-                continue;
-            }
-            if !nick_scored && field_match(nick, tok, options) {
-                score += 70; // 近似于官方名下一档
-                nick_scored = true;
-            }
+        score += score_field_prepared(&song.name, tok, options, 100, 80, 60);
+        // 别名（O(1) 查找）
+        if nick_hits
+            .get(idx)
+            .is_some_and(|set| set.contains(song.id.as_str()))
+        {
+            score += 70; // 近似于官方名下一档
         }
         // 作曲者
-        score += score_field(&song.composer, tok, options, 50, 35, 20);
+        score += score_field_prepared(&song.composer, tok, options, 50, 35, 20);
         // ID
-        score += score_field(&song.id, tok, options, 40, 25, 10);
+        score += score_field_prepared(&song.id, tok, options, 40, 25, 10);
     }
     score
 }
 
-fn score_field(
+fn score_field_prepared(
     field: &str,
-    token: &str,
+    token: &PreparedToken,
     options: SearchOptions,
     eq_w: i32,
     pre_w: i32,
@@ -893,10 +924,58 @@ fn score_field(
     if field.is_empty() {
         return 0;
     }
-    match field_match_rank(field, token, options) {
+    match field_match_rank_prepared(field, token, options) {
         Some(3) => eq_w,
         Some(2) => pre_w,
         Some(1) => sub_w,
         _ => 0,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::startup::chart_loader::ChartConstants;
+
+    fn dummy_song(id: &str, name: &str, composer: &str) -> Arc<SongInfo> {
+        Arc::new(SongInfo {
+            id: id.into(),
+            name: name.into(),
+            composer: composer.into(),
+            illustrator: "ill".into(),
+            chart_constants: ChartConstants {
+                ez: None,
+                hd: None,
+                in_level: None,
+                at: None,
+            },
+        })
+    }
+
+    #[test]
+    fn search_multi_ranking_and_tie_breaking_are_deterministic() {
+        let mut catalog = SongCatalog::default();
+        let s_b = dummy_song("b-song", "Beta", "Comp");
+        let s_a = dummy_song("a-song", "Alpha", "Comp");
+        let s_c = dummy_song("c-song", "Gamma", "Excluded");
+
+        for s in [&s_b, &s_a, &s_c] {
+            catalog.by_id.insert(s.id.clone(), Arc::clone(s));
+        }
+        catalog
+            .by_nickname
+            .entry("alp".into())
+            .or_default()
+            .push(Arc::clone(&s_b));
+        catalog.rebuild_search_cache();
+
+        // 纯排除查询所有命中分均为 0，结果必须按 id 稳定排序
+        let excl = catalog.search_multi("-Excluded", SearchMode::And, SearchOptions::default());
+        let excl_ids: Vec<&str> = excl.iter().map(|s| s.id.as_str()).collect();
+        assert_eq!(excl_ids, vec!["a-song", "b-song"]);
+
+        // 多关键词 OR：官方名精确 ("Alpha") > 别名命中 ("alp")
+        let or_res = catalog.search_multi("alpha alp", SearchMode::Or, SearchOptions::default());
+        assert_eq!(or_res[0].id, "a-song");
     }
 }

@@ -69,9 +69,21 @@ pub(super) fn content_type_from_fmt_code(code: &str) -> &'static str {
     }
 }
 
+/// 图片缩放允许的最大宽度像素，防止超大参数导致 OOM。
+pub(super) const MAX_IMAGE_WIDTH: u32 = 4096;
+/// `/image/bn` 单次请求允许的最大 N 数量。
+pub(super) const MAX_BN_N: u32 = 200;
+
 pub(super) fn validate_image_query_opts(q: &ImageQueryOpts) -> Result<(), AppError> {
+    if let Some(width) = q.width
+        && (width == 0 || width > MAX_IMAGE_WIDTH)
+    {
+        return Err(AppError::Validation(format!(
+            "width 必须在 1-{MAX_IMAGE_WIDTH} 范围内"
+        )));
+    }
     if let Some(quality) = q.webp_quality
-        && quality > 100
+        && (quality == 0 || quality > 100)
     {
         return Err(AppError::Validation(
             "webp_quality 必须在 1-100 范围内".to_string(),

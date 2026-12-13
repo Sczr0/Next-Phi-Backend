@@ -8,10 +8,10 @@ use crate::error::AppError;
 use crate::state::AppState;
 
 use crate::features::auth::bearer::{
-    SessionClaims, build_embedded_auth_claim, decode_access_token,
-    decode_access_token_allow_expired, decode_embedded_auth_with_claims, ensure_session_config,
-    extract_bearer_token, resolve_exchange_secret, resolve_expected_exchange_secret,
-    resolve_jwt_secret, validate_bearer_not_revoked,
+    SessionClaims, build_embedded_auth_claim, decode_access_token_allow_expired,
+    decode_embedded_auth_with_claims, ensure_session_config, extract_bearer_token,
+    resolve_exchange_secret, resolve_expected_exchange_secret, resolve_jwt_secret,
+    validate_bearer_not_revoked,
 };
 
 #[derive(Debug, Deserialize, utoipa::ToSchema)]
@@ -62,15 +62,6 @@ struct SessionTokenClaims<'a> {
     sae: String,
 }
 
-fn parse_authorization_token(
-    headers: &axum::http::HeaderMap,
-    cfg: &crate::config::SessionConfig,
-) -> Result<AuthzToken, AppError> {
-    let token = extract_bearer_token(headers)?;
-    let claims = decode_access_token(&token, cfg, true)?;
-    Ok(AuthzToken { token, claims })
-}
-
 fn parse_authorization_token_allow_expired(
     headers: &axum::http::HeaderMap,
     cfg: &crate::config::SessionConfig,
@@ -102,6 +93,42 @@ fn resolve_refresh_window_secs(cfg: &crate::config::SessionConfig) -> u64 {
 
 fn saturating_u64_to_i64(value: u64) -> i64 {
     i64::try_from(value).unwrap_or(i64::MAX)
+}
+
+fn compute_blacklist_expires_at(
+    claims_exp: i64,
+    cfg: &crate::config::SessionConfig,
+    now: chrono::DateTime<chrono::Utc>,
+) -> String {
+    let refresh_window_secs = saturating_u64_to_i64(resolve_refresh_window_secs(cfg));
+    let blacklist_exp_ts = claims_exp.saturating_add(refresh_window_secs);
+    chrono::DateTime::<chrono::Utc>::from_timestamp(blacklist_exp_ts, 0)
+        .unwrap_or_else(|| {
+            now + chrono::Duration::seconds(
+                saturating_u64_to_i64(cfg.access_ttl_secs).saturating_add(refresh_window_secs),
+            )
+        })
+        .to_rfc3339()
+}
+
+fn adjust_issue_time_after_gate(
+    now: chrono::DateTime<chrono::Utc>,
+    gate_rfc3339: Option<&str>,
+) -> Result<chrono::DateTime<chrono::Utc>, AppError> {
+    let Some(gate) = gate_rfc3339 else {
+        return Ok(now);
+    };
+    let gate_ts = chrono::DateTime::parse_from_rfc3339(gate)
+        .map_err(|e| AppError::Internal(format!("解析会话撤销时间失败: {e}")))?
+        .timestamp();
+    if gate_ts >= now.timestamp() {
+        Ok(
+            chrono::DateTime::<chrono::Utc>::from_timestamp(gate_ts.saturating_add(1), 0)
+                .unwrap_or(now),
+        )
+    } else {
+        Ok(now)
+    }
 }
 
 fn issue_session_access_token(
@@ -238,11 +265,16 @@ pub async fn post_session_exchange(
         crate::identity_hash::derive_user_identity_from_auth(Some(salt_value.as_str()), &auth);
     let user_hash =
         user_hash_opt.ok_or_else(|| AppError::Auth("无法识别用户（缺少可用凭证）".into()))?;
+    let now = chrono::Utc::now();
+    let mut issue_at = now;
     if let Some(storage) = state.stats_storage.as_ref() {
         storage.ensure_user_not_banned(&user_hash).await?;
+        let gate = storage
+            .get_logout_gate(&user_hash, &now.to_rfc3339())
+            .await?;
+        issue_at = adjust_issue_time_after_gate(now, gate.as_deref())?;
     }
-    let token =
-        issue_session_access_token(&auth, &user_hash, cfg, &jwt_secret, chrono::Utc::now())?;
+    let token = issue_session_access_token(&auth, &user_hash, cfg, &jwt_secret, issue_at)?;
     tracing::info!(
         target: "phi_backend::auth::performance",
         route = "/auth/session/exchange",
@@ -382,7 +414,7 @@ pub async fn post_session_logout(
     let t_total = Instant::now();
     try_cleanup_expired_session_records(&state).await;
     let cfg = ensure_session_config()?;
-    let authz = parse_authorization_token(&headers, cfg)?;
+    let authz = parse_authorization_token_allow_expired(&headers, cfg)?;
     let storage = state
         .stats_storage
         .as_ref()
@@ -392,8 +424,7 @@ pub async fn post_session_logout(
     validate_bearer_not_revoked(Some(storage), &authz.claims).await?;
     let mut logout_before = None;
     if req.scope == SessionLogoutScope::All {
-        let gate =
-            now + chrono::Duration::seconds(saturating_u64_to_i64(cfg.revoke_all_grace_secs));
+        let gate = now;
         let gate_rfc3339 = gate.to_rfc3339();
         let gate_expire = (gate
             + chrono::Duration::seconds(saturating_u64_to_i64(cfg.revoke_ttl_secs)))
@@ -403,10 +434,7 @@ pub async fn post_session_logout(
             .await?;
         logout_before = Some(gate_rfc3339);
     }
-    let exp_ts = authz.claims.exp;
-    let expires_at = chrono::DateTime::<chrono::Utc>::from_timestamp(exp_ts, 0)
-        .unwrap_or(now + chrono::Duration::seconds(saturating_u64_to_i64(cfg.access_ttl_secs)))
-        .to_rfc3339();
+    let expires_at = compute_blacklist_expires_at(authz.claims.exp, cfg, now);
 
     let _embedded_auth = decode_embedded_auth_with_claims(&authz.token, &authz.claims)?;
 
@@ -429,4 +457,104 @@ pub async fn post_session_logout(
             logout_before,
         }),
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Arc;
+
+    #[tokio::test]
+    async fn blacklist_covers_full_refresh_window_past_access_exp() {
+        let path = std::env::temp_dir().join(format!("phi_sess_bl_{}.db", Uuid::new_v4()));
+        let storage = Arc::new(
+            crate::stats_contract::StatsStorage::connect_sqlite(
+                path.to_string_lossy().as_ref(),
+                false,
+            )
+            .await
+            .expect("connect sqlite"),
+        );
+        storage.init_schema().await.expect("init schema");
+
+        let cfg = crate::config::SessionConfig::default();
+        let now = chrono::Utc::now();
+        let expired_claims = SessionClaims {
+            sub: "user-1".into(),
+            jti: "jti-expired".into(),
+            iss: cfg.jwt_issuer.clone(),
+            aud: cfg.jwt_audience.clone(),
+            iat: now.timestamp() - 1000,
+            exp: now.timestamp() - 100, // access TTL already expired
+        };
+        let bl_exp = compute_blacklist_expires_at(expired_claims.exp, &cfg, now);
+        storage
+            .add_token_blacklist(&expired_claims.jti, &bl_exp, &now.to_rfc3339())
+            .await
+            .expect("add blacklist");
+
+        // Still rejected after access TTL expired
+        let res = validate_bearer_not_revoked(Some(&storage), &expired_claims).await;
+        assert!(matches!(res, Err(AppError::Auth(_))));
+
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[tokio::test]
+    async fn immediate_relogin_after_logout_all_remains_valid() {
+        let path = std::env::temp_dir().join(format!("phi_sess_gate_{}.db", Uuid::new_v4()));
+        let storage = Arc::new(
+            crate::stats_contract::StatsStorage::connect_sqlite(
+                path.to_string_lossy().as_ref(),
+                false,
+            )
+            .await
+            .expect("connect sqlite"),
+        );
+        storage.init_schema().await.expect("init schema");
+
+        let cfg = crate::config::SessionConfig::default();
+        let now = chrono::Utc::now();
+        let old_claims = SessionClaims {
+            sub: "user-2".into(),
+            jti: "jti-old".into(),
+            iss: cfg.jwt_issuer.clone(),
+            aud: cfg.jwt_audience.clone(),
+            iat: now.timestamp(),
+            exp: now.timestamp() + 900,
+        };
+        let gate_rfc3339 = now.to_rfc3339();
+        let gate_expire = (now + chrono::Duration::seconds(3600)).to_rfc3339();
+        storage
+            .upsert_logout_gate("user-2", &gate_rfc3339, &gate_expire, &gate_rfc3339)
+            .await
+            .expect("upsert gate");
+
+        // Old token issued in the same second as logout(all) is revoked
+        assert!(
+            validate_bearer_not_revoked(Some(&storage), &old_claims)
+                .await
+                .is_err()
+        );
+
+        // Immediate re-login advances issue_at past the gate
+        let gate_loaded = storage
+            .get_logout_gate("user-2", &now.to_rfc3339())
+            .await
+            .expect("get gate");
+        let issue_at = adjust_issue_time_after_gate(now, gate_loaded.as_deref()).expect("adjust");
+        let new_claims = SessionClaims {
+            sub: "user-2".into(),
+            jti: "jti-new".into(),
+            iss: cfg.jwt_issuer.clone(),
+            aud: cfg.jwt_audience.clone(),
+            iat: issue_at.timestamp(),
+            exp: issue_at.timestamp() + 900,
+        };
+        validate_bearer_not_revoked(Some(&storage), &new_claims)
+            .await
+            .expect("re-login token must be accepted");
+
+        let _ = std::fs::remove_file(path);
+    }
 }

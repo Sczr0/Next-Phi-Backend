@@ -200,7 +200,7 @@ impl StatsStorage {
         now_rfc3339: &str,
     ) -> Result<(), AppError> {
         let mut tx = self
-            .pool
+            .state_pool
             .begin()
             .await
             .map_err(|e| AppError::Internal(format!("tx begin: {e}")))?;

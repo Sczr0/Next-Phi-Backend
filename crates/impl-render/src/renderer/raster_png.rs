@@ -12,11 +12,12 @@ pub(super) fn render_svg_to_png_scaled(
     let surface =
         super::raster_surface::render_scaled_pixmap(svg_data, is_user_generated, target_width)?;
 
-    // 编码 PNG
+    // 编码 PNG：预估为未压缩大小的 1/4（至少 64 KiB），编码完成后立即收缩多余容量，
+    // 防止写入 moka 缓存的 Bytes 长期持有 5x-10x 死内存。
     let out_cap = usize_from_u32(surface.width)
         .saturating_mul(usize_from_u32(surface.height))
         .saturating_mul(4);
-    let mut out = Vec::with_capacity(out_cap);
+    let mut out = Vec::with_capacity((out_cap / 4).max(64 * 1024));
     {
         let mut encoder = png::Encoder::new(&mut out, surface.width, surface.height);
         encoder.set_color(png::ColorType::Rgba);
@@ -40,5 +41,6 @@ pub(super) fn render_svg_to_png_scaled(
             .finish()
             .map_err(|e| AppError::ImageRendererError(format!("PNG finish error: {e}")))?;
     }
+    out.shrink_to_fit();
     Ok(out)
 }

@@ -210,7 +210,7 @@ pub(crate) async fn validate_bearer_not_revoked(
         let gate_ts = chrono::DateTime::parse_from_rfc3339(&gate)
             .map_err(|e| AppError::Internal(format!("解析会话撤销时间失败: {e}")))?
             .timestamp();
-        if claims.iat < gate_ts {
+        if claims.iat <= gate_ts {
             return Err(AppError::Auth("会话令牌已被用户作废".into()));
         }
     }
@@ -236,6 +236,7 @@ pub async fn bearer_auth_middleware(
         .headers()
         .get(axum::http::header::AUTHORIZATION)
         .is_none()
+        || extract_bearer_token(req.headers()).is_ok_and(|token| token.starts_with("dqa_"))
     {
         BearerAuthState::Absent
     } else {
@@ -612,5 +613,15 @@ mod tests {
             .expect("derive identity should succeed");
         assert_eq!(id.as_deref(), Some("bearer-user-hash"));
         assert_eq!(kind.as_deref(), Some("session_bearer"));
+    }
+
+    #[test]
+    fn dqa_prefix_is_detected_as_delegation_bearer() {
+        let mut headers = axum::http::HeaderMap::new();
+        headers.insert(
+            axum::http::header::AUTHORIZATION,
+            axum::http::HeaderValue::from_static("Bearer dqa_123456"),
+        );
+        assert!(super::extract_bearer_token(&headers).is_ok_and(|t| t.starts_with("dqa_")));
     }
 }

@@ -769,25 +769,28 @@ async fn query_summary_latency_data(
     start_utc: Option<&str>,
     end_utc: Option<&str>,
 ) -> Result<SummaryLatencyData, AppError> {
-    if let (Some(start), Some(end)) = (start_utc, end_utc) {
-        storage
-            .query_latency_percentiles_histogram(start, end)
-            .await
+    let (eff_start, eff_end) = if let (Some(s), Some(e)) = (start_utc, end_utc) {
+        (s.to_string(), e.to_string())
     } else {
-        // 无时间范围时，取首尾事件时间作为范围
-        let (first, last) = query_summary_overall(storage, None, None).await?;
-        if let (Some(f), Some(l)) = (first, last) {
-            storage.query_latency_percentiles_histogram(&f, &l).await
+        // 仅补齐缺失的一侧边界，保留调用方已指定的 start/end 过滤。
+        let (first, last) = query_summary_overall(storage, start_utc, end_utc).await?;
+        let s = start_utc.map(str::to_string).or(first);
+        let e = end_utc.map(str::to_string).or(last);
+        if let (Some(s), Some(e)) = (s, e) {
+            (s, e)
         } else {
-            Ok(SummaryLatencyData {
+            return Ok(SummaryLatencyData {
                 sample_count: 0,
                 avg_ms: None,
                 p50_ms: None,
                 p95_ms: None,
                 max_ms: None,
-            })
+            });
         }
-    }
+    };
+    storage
+        .query_latency_percentiles_histogram(&eff_start, &eff_end)
+        .await
 }
 
 async fn query_summary_overall(

@@ -326,8 +326,14 @@ async fn download_encrypted_save(url: &str, max_bytes: usize) -> Result<Bytes, S
         )));
     }
 
+    let initial_cap = response
+        .content_length()
+        .and_then(|len| usize::try_from(len).ok())
+        .map_or(64 * 1024, |len| {
+            len.min(max_bytes).min(DECOMPRESS_PREALLOC_CAP)
+        });
     let mut stream = response.bytes_stream();
-    let mut out = Vec::with_capacity(max_bytes.min(DECOMPRESS_PREALLOC_CAP));
+    let mut out = Vec::with_capacity(initial_cap);
     let mut total = 0usize;
     while let Some(chunk) = stream.next().await {
         let chunk = chunk?;

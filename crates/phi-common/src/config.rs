@@ -768,6 +768,96 @@ pub struct AppConfig {
     pub limits: LimitsConfig,
 }
 
+fn non_empty_env(name: &str) -> Option<String> {
+    std::env::var(name)
+        .ok()
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty())
+}
+
+fn format_salt_prefix(salt: Option<&str>) -> Option<String> {
+    salt.map(|s| format!("{}...", s.chars().take(4).collect::<String>()))
+}
+
+/// 显式应用所有文档声明的 `APP_*` 环境变量覆盖。
+///
+/// `config::Environment::with_prefix("APP").separator("_")` 会把每个下划线拆成层级
+/// （如 `APP_STATS_USER_HASH_SALT` → `stats.user.hash.salt`），且无法覆盖 TOML 中
+/// 已写入的 `""` 占位；`try_parsing(true)` 还会把全数字密钥解析为数值丢失前导零。
+/// 在保留既有 `config::Environment` 兼容性的同时，在此显式补齐所有 `snake_case` 键。
+fn apply_env_overrides(config: &mut AppConfig) {
+    if let Some(v) = non_empty_env("APP_STATS_USER_HASH_SALT") {
+        config.stats.user_hash_salt = Some(v);
+    }
+    if let Some(v) = non_empty_env("APP_STATS_SQLITE_PATH") {
+        config.stats.sqlite_path = v;
+    }
+    if let Ok(raw) = std::env::var("APP_STATS_STATE_DB_PATH") {
+        let trimmed = raw.trim().to_string();
+        config.stats.state_db_path = if trimmed.is_empty() {
+            None
+        } else {
+            Some(trimmed)
+        };
+    }
+    if let Some(v) = non_empty_env("APP_SESSION_JWT_SECRET") {
+        config.session.jwt_secret = v;
+    }
+    if let Some(v) = non_empty_env("APP_SESSION_EXCHANGE_SHARED_SECRET") {
+        config.session.exchange_shared_secret = v;
+    }
+    if let Some(v) = non_empty_env("APP_RESOURCES_INFO_BASE_URL") {
+        config.resources.info_base_url = Some(v);
+    }
+    if let Some(v) = non_empty_env("APP_RESOURCES_ILLUSTRATION_SIGNING_KEY") {
+        config
+            .resources
+            .illustration_signing
+            .get_or_insert_with(IllustrationSigningConfig::default)
+            .key = v;
+    }
+    if let Some(v) = non_empty_env("APP_IMAGE_SIGNING_KEY") {
+        config.image.signing.key = v;
+    }
+    if let Some(v) = non_empty_env("APP_IMAGE_ED25519_SEED") {
+        config.image.signing.ed25519_seed_hex = v;
+    }
+    if let Some(v) = non_empty_env("APP_IMAGE_MERKLE_SALT") {
+        config.image.signing.merkle_salt = v;
+    }
+    if let Some(v) = non_empty_env("APP_DELEGATION_CLIENT_SECRET") {
+        config.delegation.client_secret = v;
+    }
+    if let Some(v) = non_empty_env("APP_DELEGATION_CREDENTIAL_KEY") {
+        config.delegation.credential_key = v;
+    }
+    if let Some(v) = non_empty_env("APP_OPEN_PLATFORM_GITHUB_CLIENT_ID") {
+        config.open_platform.github.client_id = v;
+    }
+    if let Some(v) = non_empty_env("APP_OPEN_PLATFORM_GITHUB_CLIENT_SECRET") {
+        config.open_platform.github.client_secret = v;
+    }
+    if let Some(v) = non_empty_env("APP_OPEN_PLATFORM_GITHUB_REDIRECT_URI") {
+        config.open_platform.github.redirect_uri = v;
+    }
+    if let Some(v) = non_empty_env("APP_OPEN_PLATFORM_SESSION_JWT_SECRET") {
+        config.open_platform.session.jwt_secret = v;
+    }
+    if let Some(v) = non_empty_env("APP_OPEN_PLATFORM_API_KEY_HASH_SECRET") {
+        config.open_platform.api_key.hash_secret = v;
+    }
+    if let Some(v) = non_empty_env("APP_LEADERBOARD_ADMIN_TOKENS") {
+        let tokens: Vec<String> = v
+            .split(',')
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect();
+        if !tokens.is_empty() {
+            config.leaderboard.admin_tokens = tokens;
+        }
+    }
+}
+
 impl AppConfig {
     /// 从配置文件加载配置，支持环境变量覆盖
     pub fn load() -> Result<Self, ConfigError> {
@@ -786,16 +876,13 @@ impl AppConfig {
             )
             .build()?;
 
-        let config: Self = builder.try_deserialize()?;
+        let mut config: Self = builder.try_deserialize()?;
+        apply_env_overrides(&mut config);
 
         // 调试：打印 user_hash_salt 配置状态
         tracing::debug!(
             "配置加载完成: user_hash_salt = {:?}",
-            config
-                .stats
-                .user_hash_salt
-                .as_deref()
-                .map(|s| format!("{}...", &s[..s.len().min(4)]))
+            format_salt_prefix(config.stats.user_hash_salt.as_deref())
         );
 
         Ok(config)
@@ -1714,5 +1801,45 @@ mod tests {
             sentry.dsn.as_deref(),
             Some("https://public@example.ingest.sentry.io/42")
         );
+    }
+
+    #[test]
+    fn apply_env_overrides_populates_snake_case_secrets_over_empty_toml() {
+        let mut cfg = super::AppConfig::default();
+        cfg.stats.user_hash_salt = None;
+        cfg.delegation.credential_key = String::new();
+        cfg.resources.illustration_signing = Some(super::IllustrationSigningConfig::default());
+
+        unsafe {
+            std::env::set_var("APP_STATS_USER_HASH_SALT", "测试盐值xyz");
+            std::env::set_var(
+                "APP_DELEGATION_CREDENTIAL_KEY",
+                "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+            );
+            std::env::set_var("APP_RESOURCES_ILLUSTRATION_SIGNING_KEY", "001234");
+        }
+        super::apply_env_overrides(&mut cfg);
+        assert_eq!(cfg.stats.user_hash_salt.as_deref(), Some("测试盐值xyz"));
+        assert_eq!(
+            cfg.delegation.credential_key,
+            "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+        );
+        assert_eq!(
+            cfg.resources
+                .illustration_signing
+                .as_ref()
+                .map(|s| s.key.as_str()),
+            Some("001234")
+        );
+        // 非 ASCII 盐日志脱敏前缀不应 panic
+        assert_eq!(
+            super::format_salt_prefix(cfg.stats.user_hash_salt.as_deref()).as_deref(),
+            Some("测试盐值...")
+        );
+        unsafe {
+            std::env::remove_var("APP_STATS_USER_HASH_SALT");
+            std::env::remove_var("APP_DELEGATION_CREDENTIAL_KEY");
+            std::env::remove_var("APP_RESOURCES_ILLUSTRATION_SIGNING_KEY");
+        }
     }
 }

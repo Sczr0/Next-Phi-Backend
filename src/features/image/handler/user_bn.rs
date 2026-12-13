@@ -84,6 +84,17 @@ pub async fn render_bn_user(
 ) -> Result<impl IntoResponse, AppError> {
     validate_image_query_opts(&q)?;
 
+    // 限制 user 自报成绩条数，避免大输入在序列化哈希或排序/推分阶段放大 CPU/内存。
+    let cfg = AppConfig::global();
+    let max_scores = usize_from_u32(cfg.image.max_user_scores);
+    if max_scores > 0 && req.scores.len() > max_scores {
+        return Err(AppError::Validation(format!(
+            "scores 条数超过上限: {} > {}",
+            req.scores.len(),
+            max_scores
+        )));
+    }
+
     // 输出维度（fmt/模板/宽度/webp/签名）——缓存键与最终响应共用同一归一化口径。
     let output = ImageOutputCacheSpec::from_query(&q, false);
 
@@ -114,17 +125,6 @@ pub async fn render_bn_user(
         unlock_password,
         scores,
     } = req;
-
-    // 限制 user 自报成绩条数，避免大输入放大 CPU/内存（排序/推分求解均会随条数线性/超线性增长）。
-    let cfg = AppConfig::global();
-    let max_scores = usize_from_u32(cfg.image.max_user_scores);
-    if max_scores > 0 && scores.len() > max_scores {
-        return Err(AppError::Validation(format!(
-            "scores 条数超过上限: {} > {}",
-            scores.len(),
-            max_scores
-        )));
-    }
 
     let records_len = scores.len();
     let n = records_len.max(1);

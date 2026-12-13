@@ -504,8 +504,8 @@ async fn stats_summary_latency_percentiles_match_existing_index_rule() {
         .unwrap();
 
     let query = StatsSummaryQuery {
-        start: None,
-        end: None,
+        start: Some("2025-12-24".into()),
+        end: Some("2025-12-24".into()),
         timezone: Some("Asia/Shanghai".into()),
         feature: None,
         include: Some("latency".into()),
@@ -521,6 +521,61 @@ async fn stats_summary_latency_percentiles_match_existing_index_rule() {
     assert_eq!(latency.p50_ms, Some(20)); // 直方图近似，精确 ROW_NUMBER() 结果为 30
     assert_eq!(latency.p95_ms, Some(40));
     assert_eq!(latency.max_ms, Some(40));
+}
+
+#[tokio::test]
+async fn stats_summary_latency_respects_single_start_bound() {
+    let sqlite_path = tmp_sqlite_path("stats_summary_latency_single_start");
+    let state = build_test_state(&sqlite_path).await;
+    let storage = state.stats_storage.as_ref().unwrap().clone();
+
+    storage
+        .insert_events(&[
+            EventInsert {
+                ts_utc: dt_utc(2025, 1, 1, 12, 0, 0),
+                route: Some("/image/bn".into()),
+                feature: None,
+                action: None,
+                method: Some("GET".into()),
+                status: Some(200),
+                duration_ms: Some(10),
+                user_hash: None,
+                client_ip_hash: Some("ip1".into()),
+                instance: Some("inst-a".into()),
+                extra_json: None,
+            },
+            EventInsert {
+                ts_utc: dt_utc(2026, 1, 15, 12, 0, 0),
+                route: Some("/image/bn".into()),
+                feature: None,
+                action: None,
+                method: Some("GET".into()),
+                status: Some(200),
+                duration_ms: Some(42),
+                user_hash: None,
+                client_ip_hash: Some("ip2".into()),
+                instance: Some("inst-a".into()),
+                extra_json: None,
+            },
+        ])
+        .await
+        .unwrap();
+
+    let query = StatsSummaryQuery {
+        start: Some("2026-01-01".into()),
+        end: None,
+        timezone: Some("UTC".into()),
+        feature: None,
+        include: Some("latency".into()),
+        top: Some(10),
+    };
+    let Json(resp) = get_stats_summary(State(state), ValidatedQuery(query))
+        .await
+        .unwrap();
+
+    let latency = resp.latency.unwrap();
+    assert_eq!(latency.sample_count, 1);
+    assert_eq!(latency.max_ms, Some(42));
 }
 
 #[tokio::test]

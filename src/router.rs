@@ -66,11 +66,15 @@ fn build_api_router(
     config: &AppConfig,
     rate_limit: Option<RateLimitState>,
 ) -> Router<AppState> {
-    // 昂贵端点（图片渲染 / 存档 / 搜索）：叠加更严的限流层。
+    // 昂贵端点（图片渲染 / 存档 / 搜索，含 Open Platform 同类端点）：叠加更严的限流层。
     let mut expensive = Router::<AppState>::new()
         .merge(save::create_save_router())
         .merge(song::create_song_router())
         .merge(crate::features::image::create_image_router());
+    if config.open_platform.enabled {
+        expensive = expensive
+            .merge(open_platform::open_api::create_open_platform_expensive_open_api_router());
+    }
     if let Some(rl) = rate_limit {
         expensive = expensive.layer(axum::middleware::from_fn_with_state(
             rl,
@@ -89,7 +93,7 @@ fn build_api_router(
         api_router = api_router
             .merge(open_platform::auth::create_open_platform_auth_router())
             .merge(open_platform::keys::create_open_platform_keys_router())
-            .merge(open_platform::open_api::create_open_platform_open_api_router());
+            .merge(open_platform::open_api::create_open_platform_standard_open_api_router());
     }
 
     if config.delegation.enabled {
@@ -114,8 +118,21 @@ pub fn build_app(
     config: &AppConfig,
     stats_handle: Option<&StatsHandle>,
 ) -> Router {
+    build_app_with_background(state, config, stats_handle, None)
+}
+
+/// 构建完整的应用路由树，并在提供后台任务注册表时启动限流器周期清理任务。
+pub fn build_app_with_background(
+    state: AppState,
+    config: &AppConfig,
+    stats_handle: Option<&StatsHandle>,
+    background: Option<&crate::background::BackgroundTasks>,
+) -> Router {
     let ill_root = config.illustration_path();
     let rate_limit = RateLimitState::from_config(&config.limits);
+    if let (Some(rl), Some(bg)) = (rate_limit.as_ref(), background) {
+        rl.spawn_cleanup_task(bg);
+    }
     let api_router = build_api_router(&state, config, rate_limit.clone());
 
     let mut app = Router::<AppState>::new()
@@ -141,6 +158,11 @@ pub fn build_app(
     // 响应压缩
     app = app.layer(CompressionLayer::new().compress_when(compression_predicate()));
 
+    // 全局限流（置于 CorsLayer 内层：429 响应带 CORS 头，且 preflight OPTIONS 不耗配额）
+    if let Some(rl) = rate_limit {
+        app = app.layer(axum::middleware::from_fn_with_state(rl, global_rate_limit));
+    }
+
     // CORS
     if let Some(layer) = build_cors_layer(&config.cors) {
         tracing::info!("CORS 已启用");
@@ -150,11 +172,6 @@ pub fn build_app(
     // 请求体上限：超限请求在提取阶段即被拒绝，避免超大 body 占内存/带宽。
     let body_limit = usize::try_from(config.limits.max_body_bytes).unwrap_or(usize::MAX);
     app = app.layer(DefaultBodyLimit::max(body_limit));
-
-    // 全局限流（宽松；昂贵端点已在 API 子路由叠加更严一层）
-    if let Some(rl) = rate_limit {
-        app = app.layer(axum::middleware::from_fn_with_state(rl, global_rate_limit));
-    }
 
     // request_id 中间件（最外层）
     app = app.layer(axum::middleware::from_fn(

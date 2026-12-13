@@ -16,6 +16,16 @@ use crate::state::AppState;
 static STORAGE: OnceLock<Arc<DelegationStorage>> = OnceLock::new();
 static CONFIG: OnceLock<crate::config::DelegationConfig> = OnceLock::new();
 
+#[must_use]
+pub fn try_config() -> Option<&'static crate::config::DelegationConfig> {
+    CONFIG.get()
+}
+
+#[must_use]
+pub fn try_storage() -> Option<&'static Arc<DelegationStorage>> {
+    STORAGE.get()
+}
+
 #[allow(clippy::expect_used)]
 pub fn config() -> &'static crate::config::DelegationConfig {
     CONFIG

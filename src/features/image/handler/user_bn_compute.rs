@@ -61,6 +61,11 @@ pub(super) fn build_user_bn_compute_output(
         };
         // ACC 统一百分比
         let acc = item.acc;
+        if !acc.is_finite() || !(0.0..=100.0).contains(&acc) {
+            return Err(AppError::Validation(format!(
+                "scores[{idx}].acc 必须在 0-100 范围内"
+            )));
+        }
         // RKS
         let rks = crate::rks_contract::engine::calculate_chart_rks(acc, dv);
         records.push(RenderRecord {

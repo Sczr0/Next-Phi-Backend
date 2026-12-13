@@ -1,19 +1,15 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
     path::{Path, PathBuf},
-    str::FromStr,
-    sync::Arc,
-    time::Duration,
 };
 
 use arrow_array::builder::{Int64Builder, StringBuilder, UInt16Builder};
 use arrow_array::{ArrayRef, RecordBatch, builder::TimestampMillisecondBuilder};
 use arrow_schema::{DataType, Field, Schema};
-use chrono::{Datelike, NaiveDate, NaiveDateTime, NaiveTime, TimeZone, Utc};
+use chrono::{Datelike, NaiveDate, TimeZone, Utc};
 use parquet::arrow::ArrowWriter;
 use parquet::basic::{Compression, ZstdLevel};
 use parquet::file::properties::WriterProperties;
-use tokio::sync::watch;
 
 use crate::config::{StatsArchiveConfig, StatsConfig};
 use crate::error::AppError;
@@ -21,9 +17,9 @@ use crate::error::AppError;
 use super::storage::StatsStorage;
 
 // 启动时只做轻量补档，避免冷启动长时间占用 IO。
-const STARTUP_BACKFILL_MAX_DAYS: usize = 7;
+pub(super) const STARTUP_BACKFILL_MAX_DAYS: usize = 7;
 // 每日维护允许补齐的缺口上限，防止单次任务过重。
-const DAILY_BACKFILL_MAX_DAYS: usize = 30;
+pub(super) const DAILY_BACKFILL_MAX_DAYS: usize = 30;
 // 历史清理按批次删除，避免长事务锁住写入。
 const CLEANUP_DELETE_BATCH_SIZE: i64 = 5000;
 
@@ -41,40 +37,7 @@ struct CleanupStats {
     deleted_rows: i64,
 }
 
-pub async fn run_daily_archiver(
-    storage: Arc<StatsStorage>,
-    cfg: StatsConfig,
-    mut shutdown: watch::Receiver<bool>,
-) {
-    // 启动后先执行一次轻量维护（限额补档 + 清理），避免长期缺口一直积累。
-    if let Err(e) = run_maintenance_once(&storage, &cfg, Some(STARTUP_BACKFILL_MAX_DAYS)).await {
-        tracing::warn!("统计维护（启动补偿）失败: {}", e);
-    }
-
-    // 常规每日维护：在固定时间点触发。
-    loop {
-        let now = chrono::Local::now();
-        let target = parse_today_time(&cfg.daily_aggregate_time).unwrap_or((3, 0));
-        let next = next_occurrence(now, target.0, target.1);
-        let sleep_dur = (next - now).to_std().unwrap_or(Duration::from_mins(1));
-        tracing::info!("统计维护：将在 {} 触发", next);
-
-        // 协作式关停：在两次维护之间响应关停信号，不中断进行中的归档写盘。
-        tokio::select! {
-            () = tokio::time::sleep(sleep_dur) => {}
-            _ = shutdown.changed() => {
-                tracing::info!("统计维护任务收到关停信号，退出");
-                break;
-            }
-        }
-
-        if let Err(e) = run_maintenance_once(&storage, &cfg, Some(DAILY_BACKFILL_MAX_DAYS)).await {
-            tracing::warn!("统计维护失败: {}", e);
-        }
-    }
-}
-
-async fn run_maintenance_once(
+pub(super) async fn run_maintenance_once(
     storage: &StatsStorage,
     cfg: &StatsConfig,
     max_backfill_days: Option<usize>,
@@ -300,39 +263,7 @@ async fn count_one_day_events(storage: &StatsStorage, day: NaiveDate) -> Result<
         .map_err(|e| AppError::Internal(format!("count events day {day}: {e}")))
 }
 
-fn parse_today_time(s: &str) -> Option<(u32, u32)> {
-    let parts: Vec<_> = s.split(':').collect();
-    if parts.len() != 2 {
-        return None;
-    }
-    let h = u32::from_str(parts[0]).ok()?;
-    let m = u32::from_str(parts[1]).ok()?;
-    Some((h.min(23), m.min(59)))
-}
-
-#[allow(clippy::expect_used)] // 日期数学不变量：hh/mm 由调用方限制
-fn next_occurrence(
-    now: chrono::DateTime<chrono::Local>,
-    hh: u32,
-    mm: u32,
-) -> chrono::DateTime<chrono::Local> {
-    let today = now.date_naive();
-    let target = NaiveDateTime::new(
-        today,
-        NaiveTime::from_hms_opt(hh, mm, 0).expect("调用方已限制 hh<=23, mm<=59"),
-    );
-    let candidate = chrono::Local
-        .from_local_datetime(&target)
-        .single()
-        .unwrap_or(now);
-    if candidate > now {
-        candidate
-    } else {
-        candidate + chrono::Duration::days(1)
-    }
-}
-
-#[allow(clippy::expect_used)] // 日期数学不变量：00:00:00/23:59:59 恒合法
+#[allow(clippy::expect_used)] // 日期数学不变量：00:00:00 恒合法
 pub async fn archive_one_day(
     storage: &StatsStorage,
     arcfg: &StatsArchiveConfig,
@@ -342,9 +273,13 @@ pub async fn archive_one_day(
         return Ok(());
     }
     let start = Utc.from_utc_datetime(&day.and_hms_opt(0, 0, 0).expect("00:00:00 恒合法"));
-    let end = Utc.from_utc_datetime(&day.and_hms_opt(23, 59, 59).expect("23:59:59 恒合法"));
+    let end_exclusive = Utc.from_utc_datetime(
+        &(day + chrono::Duration::days(1))
+            .and_hms_opt(0, 0, 0)
+            .expect("00:00:00 恒合法"),
+    );
     let rows = storage
-        .query_archive_events_between(&start.to_rfc3339(), &end.to_rfc3339())
+        .query_archive_events_in_range(&start.to_rfc3339(), &end_exclusive.to_rfc3339())
         .await?;
 
     if rows.is_empty() {
@@ -437,33 +372,48 @@ pub async fn archive_one_day(
     let file = unique_file_in(&out_dir);
 
     // 文件创建与 Parquet 写入属于同步 IO/CPU 密集任务，避免阻塞 Tokio worker：offload 到 blocking 线程池。
+    // 先写同目录 `.parquet.tmp` 并 fsync，全部完成后再原子 rename 成 `.parquet`，
+    // 防止写入中断/磁盘满留下半截文件骗过“先归档后清理”守卫。
     let file_path = file.clone();
+    let tmp_path = file.with_extension("parquet.tmp");
     let rows = batch.num_rows();
     let compress = arcfg.compress.clone();
     let join = tokio::task::spawn_blocking(move || -> Result<(), AppError> {
-        let f = std::fs::File::create(&file_path)
-            .map_err(|e| AppError::Internal(format!("create parquet: {e}")))?;
+        let write_result = (|| -> Result<(), AppError> {
+            let f = std::fs::File::create(&tmp_path)
+                .map_err(|e| AppError::Internal(format!("create parquet: {e}")))?;
+            let sync_handle = f.try_clone().ok();
 
-        // 压缩设置
-        let compression = if compress.eq_ignore_ascii_case("snappy") {
-            Compression::SNAPPY
-        } else if compress.eq_ignore_ascii_case("zstd") {
-            Compression::ZSTD(ZstdLevel::default())
-        } else {
-            Compression::UNCOMPRESSED
-        };
-        let props = WriterProperties::builder()
-            .set_compression(compression)
-            .build();
-        let mut writer = ArrowWriter::try_new(f, schema, Some(props))
-            .map_err(|e| AppError::Internal(format!("arrow writer: {e}")))?;
-        writer
-            .write(&batch)
-            .map_err(|e| AppError::Internal(format!("write batch: {e}")))?;
-        writer
-            .close()
-            .map_err(|e| AppError::Internal(format!("close parquet: {e}")))?;
-        Ok(())
+            // 压缩设置
+            let compression = if compress.eq_ignore_ascii_case("snappy") {
+                Compression::SNAPPY
+            } else if compress.eq_ignore_ascii_case("zstd") {
+                Compression::ZSTD(ZstdLevel::default())
+            } else {
+                Compression::UNCOMPRESSED
+            };
+            let props = WriterProperties::builder()
+                .set_compression(compression)
+                .build();
+            let mut writer = ArrowWriter::try_new(f, schema, Some(props))
+                .map_err(|e| AppError::Internal(format!("arrow writer: {e}")))?;
+            writer
+                .write(&batch)
+                .map_err(|e| AppError::Internal(format!("write batch: {e}")))?;
+            writer
+                .close()
+                .map_err(|e| AppError::Internal(format!("close parquet: {e}")))?;
+            if let Some(sf) = sync_handle {
+                let _ = sf.sync_all();
+            }
+            std::fs::rename(&tmp_path, &file_path)
+                .map_err(|e| AppError::Internal(format!("rename parquet: {e}")))?;
+            Ok(())
+        })();
+        if write_result.is_err() {
+            let _ = std::fs::remove_file(&tmp_path);
+        }
+        write_result
     })
     .await;
     match join {
@@ -628,6 +578,40 @@ mod tests {
                 .await
                 .expect("count old day")
                 > 0
+        );
+
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn archive_one_day_captures_subsecond_23_59_59_and_ignores_tmp_files() {
+        let (root, db_path, archive_dir) = temp_paths("subsec_tmp");
+        let storage = build_storage(&db_path).await;
+        std::fs::create_dir_all(&archive_dir).expect("create archive dir");
+
+        let day = NaiveDate::from_ymd_opt(2026, 1, 15).unwrap();
+        let mut evt = build_event(day);
+        evt.ts_utc = Utc.from_utc_datetime(&day.and_hms_nano_opt(23, 59, 59, 987_654_321).unwrap());
+        storage.insert_events(&[evt]).await.expect("seed event");
+
+        // 写入一个未完成临时文件，必须被 collect_archived_days 忽略。
+        let orphan_day = NaiveDate::from_ymd_opt(2026, 1, 14).unwrap();
+        let tmp_dir = super::partition_dir(archive_dir.to_string_lossy().as_ref(), orphan_day);
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+        std::fs::write(tmp_dir.join("events-partial.parquet.tmp"), b"").unwrap();
+
+        let mut cfg = StatsConfig::default();
+        cfg.archive.parquet = true;
+        cfg.archive.dir = archive_dir.to_string_lossy().to_string();
+        archive_one_day(&storage, &cfg.archive, day)
+            .await
+            .expect("archive subsecond day");
+
+        let archived = collect_archived_days(archive_dir.as_path()).expect("collect");
+        assert!(archived.contains(&day), "23:59:59.987654321 事件必须被归档");
+        assert!(
+            !archived.contains(&orphan_day),
+            ".parquet.tmp 不应视为已归档"
         );
 
         let _ = std::fs::remove_dir_all(root);

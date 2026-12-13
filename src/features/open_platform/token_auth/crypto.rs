@@ -50,19 +50,22 @@ pub(super) fn extract_open_api_token(headers: &HeaderMap) -> Result<String, AppE
 }
 
 pub(super) fn client_ip_from_headers(headers: &HeaderMap) -> Option<String> {
+    if !crate::config::AppConfig::try_global().is_none_or(|c| c.limits.trust_forwarded_for) {
+        return None;
+    }
     if let Some(v) = headers
         .get("x-forwarded-for")
         .and_then(|v| v.to_str().ok())
         .and_then(|s| s.split(',').next())
     {
         let ip = v.trim();
-        if !ip.is_empty() {
+        if !ip.is_empty() && ip.parse::<std::net::IpAddr>().is_ok() {
             return Some(ip.to_string());
         }
     }
     if let Some(v) = headers.get("x-real-ip").and_then(|v| v.to_str().ok()) {
         let ip = v.trim();
-        if !ip.is_empty() {
+        if !ip.is_empty() && ip.parse::<std::net::IpAddr>().is_ok() {
             return Some(ip.to_string());
         }
     }

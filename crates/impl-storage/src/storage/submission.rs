@@ -115,7 +115,7 @@ impl StatsStorage {
         keep: u32,
         batch_size: i64,
     ) -> Result<i64, AppError> {
-        if keep == 0 {
+        if keep == 0 || batch_size <= 0 {
             return Ok(0);
         }
         let mut total_deleted = 0i64;
@@ -219,12 +219,11 @@ impl StatsStorage {
                     "SELECT id, total_rks, rks_jump, created_at
                      FROM save_submissions
                      WHERE user_hash = ?
-                       AND (created_at < ? OR (created_at = ? AND id < ?))
+                       AND (created_at, id) < (?, ?)
                      ORDER BY created_at DESC, id DESC
                      LIMIT ?",
                 )
                 .bind(user_hash)
-                .bind(&cursor.created_at)
                 .bind(&cursor.created_at)
                 .bind(cursor.id)
                 .bind(fetch_limit)

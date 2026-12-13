@@ -32,6 +32,7 @@ impl StatsStorage {
         wal: bool,
         tuning: PoolTuning,
     ) -> Result<Self, AppError> {
+        let effective_state_path = state_path.map(str::trim).filter(|s| !s.is_empty());
         let pool = Self::open_pool(
             path,
             wal,
@@ -40,7 +41,7 @@ impl StatsStorage {
         )
         .await?;
         let state_pool = Self::open_pool(
-            state_path.unwrap_or(path),
+            effective_state_path.unwrap_or(path),
             wal,
             tuning.state_max_connections.max(1),
             tuning.acquire_timeout_secs,
@@ -363,6 +364,24 @@ impl StatsStorage {
         Ok(())
     }
 
+    /// 判断当前是否为双库模式（`pool` 与 `state_pool` 的 `main` 数据库文件路径不同）。
+    pub async fn is_split_db(&self) -> Result<bool, AppError> {
+        let stats_file: Option<String> =
+            sqlx::query_scalar("SELECT file FROM pragma_database_list WHERE name = 'main'")
+                .fetch_optional(&self.pool)
+                .await
+                .map_err(|e| AppError::Internal(format!("query stats db file: {e}")))?;
+        let state_file: Option<String> =
+            sqlx::query_scalar("SELECT file FROM pragma_database_list WHERE name = 'main'")
+                .fetch_optional(&self.state_pool)
+                .await
+                .map_err(|e| AppError::Internal(format!("query state db file: {e}")))?;
+        Ok(matches!(
+            (stats_file.as_deref(), state_file.as_deref()),
+            (Some(a), Some(b)) if !a.is_empty() && !b.is_empty() && a != b
+        ))
+    }
+
     /// 日常数据库维护（D4/D7）：VACUUM 回收删除行占用的页面 + PRAGMA optimize 刷新查询计划。
     ///
     /// 注意：
@@ -380,6 +399,16 @@ impl StatsStorage {
             .execute(&self.pool)
             .await
             .map_err(|e| AppError::Internal(format!("pragma optimize: {e}")))?;
+        if self.is_split_db().await? {
+            sqlx::query("VACUUM;")
+                .execute(&self.state_pool)
+                .await
+                .map_err(|e| AppError::Internal(format!("state vacuum: {e}")))?;
+            sqlx::query("PRAGMA optimize;")
+                .execute(&self.state_pool)
+                .await
+                .map_err(|e| AppError::Internal(format!("state pragma optimize: {e}")))?;
+        }
         Ok(())
     }
 
@@ -529,6 +558,80 @@ mod tests {
         .await
         .expect("stats-in-state");
         assert_eq!(stats_in_state, 0, "领域文件不得含统计表（互斥）");
+
+        let _ = std::fs::remove_file(&stats_path);
+        let _ = std::fs::remove_file(&state_path);
+    }
+
+    #[tokio::test]
+    async fn empty_state_db_path_falls_back_to_single_file_mode() {
+        for empty in [Some(""), Some("   ")] {
+            let path = temp_db_path("empty_state");
+            let storage =
+                StatsStorage::connect_split(path.to_string_lossy().as_ref(), empty, false)
+                    .await
+                    .expect("connect");
+            assert!(
+                !storage.is_split_db().await.expect("is_split"),
+                "空 state_db_path 应回退为单文件模式"
+            );
+            storage.init_schema().await.expect("schema");
+            storage
+                .set_user_moderation_status(
+                    "u1",
+                    "banned",
+                    Some("test"),
+                    "admin:test",
+                    "2026-01-01T00:00:00Z",
+                )
+                .await
+                .expect("moderation status works");
+            let _ = std::fs::remove_file(&path);
+        }
+    }
+
+    #[tokio::test]
+    async fn split_db_moderation_alias_and_vacuum_hit_state_pool() {
+        let stats_path = temp_db_path("split_ops_stats");
+        let state_path = temp_db_path("split_ops_state");
+        let storage = StatsStorage::connect_split(
+            stats_path.to_string_lossy().as_ref(),
+            Some(state_path.to_string_lossy().as_ref()),
+            false,
+        )
+        .await
+        .expect("split connect");
+        assert!(storage.is_split_db().await.expect("is_split"));
+        storage.init_schema().await.expect("schema");
+
+        storage
+            .set_user_moderation_status(
+                "u1",
+                "banned",
+                Some("cheating"),
+                "admin:abc",
+                "2026-01-01T00:00:00Z",
+            )
+            .await
+            .expect("moderation status on state_pool");
+        assert_eq!(
+            storage
+                .get_user_moderation_status("u1")
+                .await
+                .expect("read status")
+                .as_deref(),
+            Some("banned")
+        );
+
+        storage
+            .force_set_user_alias("u1", "Alice", "2026-01-01T00:00:00Z")
+            .await
+            .expect("force alias on state_pool");
+
+        storage
+            .vacuum_and_optimize()
+            .await
+            .expect("vacuum both pools");
 
         let _ = std::fs::remove_file(&stats_path);
         let _ = std::fs::remove_file(&state_path);

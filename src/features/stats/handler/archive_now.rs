@@ -57,7 +57,8 @@ pub async fn trigger_archive_now(
         .stats_storage
         .as_ref()
         .ok_or_else(|| AppError::Internal("统计存储未初始化".into()))?;
-    archive_one_day(storage, &crate::config::StatsArchiveConfig::default(), day).await?;
+    let arcfg = &crate::config::AppConfig::global().stats.archive;
+    archive_one_day(storage, arcfg, day).await?;
     Ok(Json(ArchiveNowResponse {
         ok: true,
         date: day.to_string(),

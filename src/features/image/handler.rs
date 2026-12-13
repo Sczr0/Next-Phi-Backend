@@ -72,11 +72,10 @@ pub fn create_image_router() -> Router<AppState> {
         .signing
         .public_verify
     {
-        router = router.route("/verify", post(verify_image));
+        router = router
+            .route("/verify", post(verify_image))
+            .route("/verify", get(verify_image_get));
     }
-
-    // 始终注册 GET 版本（方便浏览器直接访问）
-    router = router.route("/verify", get(verify_image_get));
 
     // Ed25519 公钥查询（始终可用，便于客户端获取验签公钥）
     router = router.route("/verify/public-key", get(get_public_key));
@@ -157,7 +156,15 @@ pub async fn verify_image(
         }));
     }
 
-    match crate::features::image::signing::verify_svg_signature(&req.svg, cfg) {
+    let svg = req.svg;
+    let cfg_owned = cfg.clone();
+    let verify_result = tokio::task::spawn_blocking(move || {
+        crate::features::image::signing::verify_svg_signature(&svg, &cfg_owned)
+    })
+    .await
+    .map_err(|e| AppError::Internal(format!("验签任务执行失败: {e}")))?;
+
+    match verify_result {
         Ok(sig) => {
             let signed_at = chrono::DateTime::from_timestamp(sig.timestamp.cast_signed(), 0)
                 .map(|dt| dt.to_rfc3339());

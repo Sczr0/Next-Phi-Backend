@@ -69,6 +69,26 @@ pub struct AdminSetUserStatusRequest {
     pub reason: Option<String>,
 }
 
+fn constant_time_eq(left: &[u8], right: &[u8]) -> bool {
+    if left.len() != right.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (a, b) in left.iter().zip(right) {
+        diff |= a ^ b;
+    }
+    diff == 0
+}
+
+fn admin_token_fingerprint(token: &str) -> String {
+    use sha2::Digest;
+
+    let digest = sha2::Sha256::digest(token.as_bytes());
+    let hex_str = hex::encode(digest);
+    let prefix = &hex_str[..hex_str.len().min(12)];
+    format!("admin:{prefix}")
+}
+
 pub(crate) fn require_admin_with_cfg(
     cfg: &crate::config::AppConfig,
     headers: &HeaderMap,
@@ -81,15 +101,16 @@ pub(crate) fn require_admin_with_cfg(
     if provided.is_empty() {
         return Err(AppError::Auth("缺少管理员令牌".into()));
     }
-    let ok = cfg
-        .leaderboard
-        .admin_tokens
-        .iter()
-        .any(|t| t.trim() == provided);
-    if !ok {
+    let mut matched = false;
+    for t in &cfg.leaderboard.admin_tokens {
+        if constant_time_eq(t.trim().as_bytes(), provided.as_bytes()) {
+            matched = true;
+        }
+    }
+    if !matched {
         return Err(AppError::Auth("管理员令牌无效".into()));
     }
-    Ok(provided.to_string())
+    Ok(admin_token_fingerprint(provided))
 }
 
 pub(crate) fn require_admin(headers: &HeaderMap) -> Result<String, AppError> {
@@ -443,6 +464,10 @@ pub async fn post_resolve(
         .stats_storage
         .as_ref()
         .ok_or_else(|| AppError::Internal("统计存储未初始化".into()))?;
+    let user_hash = req.user_hash.trim();
+    if user_hash.is_empty() {
+        return Err(AppError::Validation("userHash 不能为空".into()));
+    }
     let now = chrono::Utc::now().to_rfc3339();
     let st = req.status.trim().to_lowercase();
     if !matches!(st.as_str(), "approved" | "shadow" | "banned" | "rejected") {
@@ -450,15 +475,7 @@ pub async fn post_resolve(
             "status 必须为 approved|shadow|banned|rejected".into(),
         ));
     }
-    apply_user_status(
-        storage,
-        &req.user_hash,
-        &st,
-        req.reason.as_deref(),
-        &admin,
-        &now,
-    )
-    .await?;
+    apply_user_status(storage, user_hash, &st, req.reason.as_deref(), &admin, &now).await?;
     Ok(Json(OkResponse { ok: true }))
 }
 
@@ -511,14 +528,41 @@ pub async fn post_alias_force(
         .stats_storage
         .as_ref()
         .ok_or_else(|| AppError::Internal("统计存储未初始化".into()))?;
+    let user_hash = req.user_hash.trim();
+    if user_hash.is_empty() {
+        return Err(AppError::Validation("userHash 不能为空".into()));
+    }
     let now = chrono::Utc::now().to_rfc3339();
     let alias = req.alias.trim();
     validate_alias_format(alias)?;
-    storage
-        .force_set_user_alias(&req.user_hash, alias, &now)
-        .await?;
+    storage.force_set_user_alias(user_hash, alias, &now).await?;
     Ok(Json(OkAliasResponse {
         ok: true,
         alias: alias.to_string(),
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::require_admin_with_cfg;
+    use crate::config::AppConfig;
+    use axum::http::{HeaderMap, HeaderValue};
+
+    #[test]
+    fn require_admin_returns_fingerprint_never_raw_token() {
+        let mut cfg = AppConfig::default();
+        cfg.leaderboard.admin_tokens = vec!["super-secret-admin-token".to_string()];
+
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            "x-admin-token",
+            HeaderValue::from_static("super-secret-admin-token"),
+        );
+        let id = require_admin_with_cfg(&cfg, &headers).expect("valid admin token");
+        assert!(id.starts_with("admin:"));
+        assert!(!id.contains("super-secret-admin-token"));
+
+        headers.insert("x-admin-token", HeaderValue::from_static("wrong-token"));
+        assert!(require_admin_with_cfg(&cfg, &headers).is_err());
+    }
 }

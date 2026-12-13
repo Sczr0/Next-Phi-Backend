@@ -125,7 +125,13 @@ pub async fn init_stats(
         tokio::fs::create_dir_all(dir).await.ok();
     }
     // D1（ADR-0002）：state_db_path 设置后双库连接；否则单文件兼容模式（历史行为）。
-    if let Some(state_path) = config.stats.state_db_path.as_deref() {
+    let state_db_path = config
+        .stats
+        .state_db_path
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    if let Some(state_path) = state_db_path {
         if let Some(dir) = PathBuf::from(state_path).parent() {
             tokio::fs::create_dir_all(dir).await.ok();
         }
@@ -139,7 +145,7 @@ pub async fn init_stats(
     let storage = Arc::new(
         StatsStorage::connect_split_tuned(
             &config.stats.sqlite_path,
-            config.stats.state_db_path.as_deref(),
+            state_db_path,
             config.stats.sqlite_wal,
             PoolTuning {
                 stats_max_connections: config.stats.pool_max_connections,
@@ -158,13 +164,12 @@ pub async fn init_stats(
     let batch_size = config.stats.batch_size;
     let flush_interval = Duration::from_millis(config.stats.flush_interval_ms);
     tokio::spawn(async move {
-        use tokio::time::{Instant, sleep};
         let mut buf: Vec<EventInsert> = Vec::with_capacity(batch_size);
-        let mut last = Instant::now();
+        let mut flush_tick = tokio::time::interval(flush_interval.max(Duration::from_millis(1)));
+        flush_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         let mut shutdown_rx = shutdown_rx; // mutable local receiver
 
         loop {
-            let timeout = flush_interval;
             tokio::select! {
                 // 收到关闭信号：尽快刷新并退出
                 _ = shutdown_rx.changed() => {
@@ -199,7 +204,6 @@ pub async fn init_stats(
                                 tracing::warn!("stats insert batch failed: {}", e);
                             }
                             buf.clear();
-                            last = Instant::now();
                         }
                     } else {
                         tracing::info!("统计事件通道关闭，处理剩余事件...");
@@ -225,14 +229,13 @@ pub async fn init_stats(
                         break;
                     }
                 }
-                // 定时刷新
-                () = sleep(timeout) => {
-                    if !buf.is_empty() && last.elapsed() >= flush_interval {
+                // 定时刷新（interval 不会在每次收到事件后被重置，防止持续流量下刷盘饿死）
+                _ = flush_tick.tick() => {
+                    if !buf.is_empty() {
                         if let Err(e) = writer_storage.insert_events(&buf).await {
                             tracing::warn!("stats periodic flush failed: {}", e);
                         }
                         buf.clear();
-                        last = Instant::now();
                     }
                 }
             }
@@ -309,11 +312,17 @@ pub async fn init_stats(
             }
             // 预聚合新写入后清理 summary 缓存，避免返回看不到上一日新增数据的旧结果。
             crate::features::stats::handler::invalidate_all_stats_summary_cache();
-            // D4/D7: 每日数据库维护——VACUUM 回收归档/清理后删除行占用的页面（配合
-            // 连接级 auto_vacuum=incremental 完成模式转换），PRAGMA optimize 刷新查询计划。
-            // 每次聚合后执行一次，低峰运行、频率与聚合一致。
-            if let Err(e) = agg_storage.vacuum_and_optimize().await {
-                tracing::warn!("统计库维护 (VACUUM/optimize) 失败: {e}");
+            // 统一单生产者维护顺序（Charter §4.6）：先归档/清理热事件，再按保留策略修剪提交表，
+            // 最后执行 VACUUM/optimize 一次性回收两库空间，避免聚合与归档在凌晨撞写锁。
+            if agg_cfg.archive.parquet
+                && let Err(e) = crate::features::stats::archive::run_maintenance_once(
+                    &agg_storage,
+                    &agg_cfg,
+                    Some(crate::features::stats::archive::DAILY_BACKFILL_MAX_DAYS),
+                )
+                .await
+            {
+                tracing::warn!("每日归档维护失败: {e}");
             }
             // D5（opt-in）：save_submissions 保留策略——每用户保留最近 N 条（配置 >0 才启用；
             // 默认 0 = 不清理，零行为变化；影响 RKS 历史可回溯长度，见 ADR-0003）。
@@ -326,6 +335,11 @@ pub async fn init_stats(
                     Ok(_) => {}
                     Err(e) => tracing::warn!("save_submissions 保留策略清理失败: {e}"),
                 }
+            }
+            // D4/D7: 每日数据库维护——VACUUM 回收归档/清理后删除行占用的页面（双库模式下同时覆盖 state.db），
+            // PRAGMA optimize 刷新查询计划。
+            if let Err(e) = agg_storage.vacuum_and_optimize().await {
+                tracing::warn!("统计库维护 (VACUUM/optimize) 失败: {e}");
             }
         }
     });
@@ -372,13 +386,23 @@ pub async fn init_stats(
         });
     }
 
-    // 每日归档任务
+    // 启动时轻量归档补偿（常规每日归档已合并至上方单生产者每日维护循环，不再并行抢锁）
     if config.stats.archive.parquet {
         let archiver_storage = storage.clone();
         let cfg = config.stats.clone();
         background.spawn(move |shutdown| async move {
-            crate::features::stats::archive::run_daily_archiver(archiver_storage, cfg, shutdown)
-                .await;
+            if *shutdown.borrow() {
+                return;
+            }
+            if let Err(e) = crate::features::stats::archive::run_maintenance_once(
+                &archiver_storage,
+                &cfg,
+                Some(crate::features::stats::archive::STARTUP_BACKFILL_MAX_DAYS),
+            )
+            .await
+            {
+                tracing::warn!("统计维护（启动补偿）失败: {}", e);
+            }
         });
     }
 
