@@ -656,7 +656,7 @@ fn validate_image_query_opts_enforces_width_and_quality_bounds() {
 #[test]
 fn user_bn_compute_rejects_non_finite_or_out_of_range_acc() {
     let mut catalog = crate::song_contract::SongCatalog::default();
-    let info = Arc::new(crate::features::song::models::SongInfo {
+    let info = Arc::new(crate::song_contract::SongInfo {
         id: "song-1".into(),
         name: "Song One".into(),
         composer: "Comp".into(),
